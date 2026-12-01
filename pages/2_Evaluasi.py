@@ -183,6 +183,68 @@ with st.container(border=True, key="kartu_evaluasi"):
                 except Exception as exc:
                     render_failure_card(f"Evaluasi gagal: {exc}")
 
+        with st.expander("Training model (opsi 2: proses terpisah)", expanded=False):
+            st.warning(
+                "Training berjalan sebagai proses terpisah dan bisa memakan resource besar. "
+                "Gunakan hanya di lingkungan yang punya dependensi training (requirements-train.txt) "
+                "dan GPU/CPU yang memadai. Backup model lama dibuat otomatis sebelum start."
+            )
+            try:
+                from core.training import get_job_status, start_training_job, tail_log
+            except Exception as exc:
+                render_failure_card(f"Modul training tidak bisa dimuat: {exc}")
+                get_job_status = None
+
+            if get_job_status is not None:
+                status_job = get_job_status()
+                berjalan = bool(status_job.get("running"))
+                st.caption(
+                    f"Status: {'berjalan' if berjalan else 'tidak berjalan'} | "
+                    f"PID: {status_job.get('pid', '-')} | Log: {status_job.get('log_path', '-')}"
+                )
+                if status_job.get("backups"):
+                    st.caption("Backup: " + ", ".join(status_job.get("backups", [])))
+
+                with st.form("form_training"):
+                    data_yaml = st.text_input(
+                        "data.yaml",
+                        value="data/indonesian-license-plate-dataset/data.yaml",
+                    )
+                    model_base = st.text_input("Model dasar", value="yolo11n.pt")
+                    c1, c2, c3, c4 = st.columns(4)
+                    with c1:
+                        ep = st.number_input("Epoch", min_value=1, max_value=500, value=100, step=1)
+                    with c2:
+                        bs = st.number_input("Batch", min_value=1, max_value=128, value=16, step=1)
+                    with c3:
+                        imgsz = st.number_input("Imgsz", min_value=320, max_value=1280, value=640, step=32)
+                    with c4:
+                        device = st.text_input("Device", value="0", help="0 untuk GPU, cpu untuk CPU")
+                    konfirmasi = st.checkbox("Saya paham risikonya dan ingin menjalankan training")
+                    mulai = st.form_submit_button("Mulai training", disabled=berjalan)
+
+                if mulai:
+                    if not konfirmasi:
+                        render_failure_card("Centang konfirmasi dulu sebelum memulai training.")
+                    else:
+                        try:
+                            job = start_training_job(
+                                data_yaml=data_yaml,
+                                model=model_base,
+                                epochs=int(ep),
+                                batch=int(bs),
+                                imgsz=int(imgsz),
+                                device=str(device),
+                            )
+                            st.success(f"Training dimulai. PID: {job.get('pid')}. Lihat log di bawah.")
+                        except Exception as exc:
+                            render_failure_card(f"Gagal memulai training: {exc}")
+
+                if st.button("Refresh status/log training", key="refresh_training_log"):
+                    status_job = get_job_status()
+                log_tail = tail_log(80)
+                st.text_area("Log training (tail)", value=log_tail, height=220)
+
     # -------------------------------------------------- 1. Acuan
     with tab_acuan:
         status_chip(
