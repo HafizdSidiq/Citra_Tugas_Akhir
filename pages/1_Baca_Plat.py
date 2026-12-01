@@ -62,6 +62,7 @@ PRESET = {
 }
 
 TAHAPAN_TAMPIL = [
+    ("deteksi_yolo", "Deteksi YOLO", "Model YOLO mendeteksi kotak plat pada citra asli (bila dipakai)."),
     ("resize", "Perkecil citra", "Deteksi memakai citra maksimal 960 px dengan rasio tetap."),
     ("grayscale", "Ubah ke abu-abu", "Warna dihapus agar kontras teks lebih mudah diukur."),
     ("enhanced", "Perkuat kontras", "CLAHE dan filter bilateral menaikkan kontras sekaligus menekan noise."),
@@ -262,6 +263,12 @@ with st.container(border=True, key="kartu_baca"):
 
         for amaran in result.warnings:
             render_failure_card(_terjemah_pesan(amaran))
+        status_yolo = str(getattr(result, "yolo_status", "") or "").strip()
+        if status_yolo and status_yolo not in result.warnings:
+            if "tidak ditemukan" in status_yolo.lower():
+                render_info_card("Model YOLO", status_yolo + " Metode klasik dipakai.")
+            else:
+                st.caption(f"Status YOLO: {status_yolo}")
 
         if len(result.plates) > 1:
             with st.expander("Kandidat lain", expanded=False):
@@ -286,22 +293,23 @@ with st.container(border=True, key="kartu_baca"):
 
         tab_tahapan, tab_waktu = st.tabs(["Tahapan", "Waktu"])
         with tab_tahapan:
-            st.caption("Sembilan tahap pengolahan, masing-masing satu kalimat penjelas.")
+            metode = getattr(result, "detection_method", "klasik")
+            st.caption(
+                f"Metode lokalisasi: **{metode}**. Tahap pengolahan ditampilkan per langkah."
+            )
             tersedia = {
                 kunci: gambar
                 for kunci, gambar in result.stages.items()
                 if not any(kunci.endswith(f"_{i}") for i in range(2, 7))
             }
-            for pasangan in range(0, len(TAHAPAN_TAMPIL), 2):
+            tahap_ada = [(k, j, p) for k, j, p in TAHAPAN_TAMPIL if k in tersedia]
+            for pasangan in range(0, len(tahap_ada), 2):
                 kiri, kanan = st.columns(2)
                 for kolom, (kunci, judul, penjelasan) in zip(
-                    (kiri, kanan), TAHAPAN_TAMPIL[pasangan : pasangan + 2]
+                    (kiri, kanan), tahap_ada[pasangan : pasangan + 2]
                 ):
                     with kolom:
                         gambar = tersedia.get(kunci)
-                        if gambar is None:
-                            st.caption(f"{judul}: tahap tidak tersedia pada citra ini.")
-                            continue
                         render_image_card(
                             gambar,
                             f"{judul} — {penjelasan}",

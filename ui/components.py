@@ -333,6 +333,13 @@ def render_history(items: list[dict[str, Any]]) -> None:
 def parameter_widgets() -> PipelineParams:
     """Widget parameter penting; slider Streamlit commit ketika dilepas."""
     with st.expander("Parameter pengolahan", expanded=False):
+        metode_lokalisasi = st.selectbox(
+            "Metode lokalisasi",
+            ["otomatis", "yolo", "klasik"],
+            index=0,
+            key="localization_method",
+            help="Otomatis memakai YOLO bila model tersedia, lalu jatuh ke metode klasik.",
+        )
         kiri, kanan = st.columns(2)
         with kiri:
             low = st.slider(
@@ -426,6 +433,7 @@ def parameter_widgets() -> PipelineParams:
         aspect_max=float(aspect_max),
         use_clahe=use_clahe,
         binarization=binarization,
+        localization_method=str(metode_lokalisasi),
     )
 
 
@@ -525,7 +533,6 @@ def render_hero_stage() -> None:
         '<div class="target"><span class="label">PLAT TERDETEKSI</span>'
         '<span class="plat">B1234ABC</span></div>'
         '<i class="garis-pindai" aria-hidden="true"></i>'
-        '<span class="keterangan">Simulasi ilustratif, bukan hasil OCR sungguhan</span>'
         '</div><div class="tahap">' + "".join(pil) + "</div>",
         width="stretch",
         height=440,

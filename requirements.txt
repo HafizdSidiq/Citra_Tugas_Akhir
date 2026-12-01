@@ -5,4 +5,5 @@ pillow>=10.0.0
 pandas>=2.0.0
 pytesseract>=0.3.10
 kagglehub>=0.3.0
+onnxruntime>=1.18.0
 pytest>=8.0.0

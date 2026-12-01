@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -25,6 +26,7 @@ from ui.components import (
 )
 
 DEFAULT_REFERENCE = Path("docs/acuan_ocr.csv")
+DEFAULT_EVAL_RESULT = Path("models/hasil_evaluasi.json")
 CONDITIONS = [
     "",
     "siang",
@@ -63,8 +65,9 @@ with st.container(border=True, key="kartu_evaluasi"):
         "Ukur lokalisasi dan bacaan OCR hanya pada data uji yang sudah ditandai.",
     )
 
-    tab_acuan, tab_prediksi, tab_hasil, tab_banding = st.tabs(
+    tab_klasik_yolo, tab_acuan, tab_prediksi, tab_hasil, tab_banding = st.tabs(
         [
+            "Klasik vs YOLO",
             "1 Acuan",
             "2 Prediksi",
             "3 Hasil",
@@ -76,6 +79,109 @@ with st.container(border=True, key="kartu_evaluasi"):
     filled = 0
     predictions: dict[str, list[dict[str, object]]] = {}
     base_params = PipelineParams()
+
+    # ------------------------------------------- Klasik vs YOLO
+    with tab_klasik_yolo:
+        st.caption(
+            "Perbandingan ini dibaca dari file hasil evaluasi. Aplikasi tidak melatih "
+            "model dan tidak menghitung ulang kecuali tombol eksplisit ditekan."
+        )
+        if DEFAULT_EVAL_RESULT.exists():
+            try:
+                eval_data = json.loads(DEFAULT_EVAL_RESULT.read_text(encoding="utf-8"))
+            except Exception as exc:
+                eval_data = None
+                render_failure_card(f"Gagal membaca {DEFAULT_EVAL_RESULT}: {exc}")
+        else:
+            eval_data = None
+            render_empty_state(
+                "Belum ada hasil evaluasi",
+                f"File {DEFAULT_EVAL_RESULT.as_posix()} belum ada. Jalankan "
+                "`python scripts/evaluasi.py --output models/hasil_evaluasi.json` "
+                "setelah model dan dataset tersedia.",
+            )
+
+        if isinstance(eval_data, dict):
+            model_info = eval_data.get("model", {}) if isinstance(eval_data.get("model"), dict) else {}
+            meta = model_info.get("metadata") if isinstance(model_info.get("metadata"), dict) else {}
+            st.markdown("**Metadata model**")
+            meta_rows = [
+                {"Bidang": "File model", "Nilai": str(model_info.get("path", "-"))},
+                {"Bidang": "Tersedia", "Nilai": "Ya" if model_info.get("available") else "Tidak"},
+                {"Bidang": "Status", "Nilai": str(model_info.get("status", "-"))},
+                {"Bidang": "Checksum cocok", "Nilai": str(model_info.get("checksum_ok", "-"))},
+            ]
+            if meta:
+                meta_rows.extend(
+                    [
+                        {"Bidang": "Model dasar", "Nilai": str(meta.get("base_model", "-"))},
+                        {"Bidang": "Tanggal", "Nilai": str(meta.get("created_at", "-"))},
+                        {"Bidang": "Seed", "Nilai": str(meta.get("seed", "-"))},
+                        {"Bidang": "Epoch", "Nilai": str(meta.get("epochs", "-"))},
+                        {"Bidang": "Ukuran citra", "Nilai": str(meta.get("imgsz", "-"))},
+                        {"Bidang": "Split", "Nilai": json.dumps(meta.get("splits", {}), ensure_ascii=False)},
+                    ]
+                )
+                tm = meta.get("test_metrics", {}) if isinstance(meta.get("test_metrics"), dict) else {}
+                if tm:
+                    meta_rows.append(
+                        {"Bidang": "Metrik uji (metadata)", "Nilai": json.dumps(tm, ensure_ascii=False)}
+                    )
+            st.dataframe(pd.DataFrame(meta_rows), hide_index=True, width="stretch")
+
+            perbandingan = eval_data.get("perbandingan", [])
+            if isinstance(perbandingan, list) and perbandingan:
+                st.markdown("**Tabel perbandingan klasik vs YOLO**")
+                rows = []
+                for item in perbandingan:
+                    if not isinstance(item, dict):
+                        continue
+                    rows.append(
+                        {
+                            "Metode": item.get("metode", "-"),
+                            "N citra": item.get("n_citra", "-"),
+                            "Recall lokalisasi IoU>=0.5": item.get("recall_lokalisasi_iou05"),
+                            "Hit top-1": item.get("hit_top1"),
+                            "Rata-rata kotak/citra": item.get("rata_kotak_per_citra"),
+                            "N teks acuan": item.get("n_teks_acuan", 0),
+                            "Akurasi plat": item.get("akurasi_plat"),
+                            "Akurasi karakter": item.get("akurasi_karakter"),
+                        }
+                    )
+                st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+                st.caption(
+                    f"Ground truth kotak: {eval_data.get('ground_truth_kotak', '-')}. "
+                    f"{eval_data.get('catatan_teks', '')}"
+                )
+            else:
+                render_empty_state(
+                    "Data perbandingan kosong",
+                    "File hasil evaluasi tidak berisi array perbandingan yang valid.",
+                )
+
+            st.caption(
+                f"Dibuat: {eval_data.get('generated_at', '-')} | "
+                f"Citra dievaluasi: {eval_data.get('n_citra_uji_dievaluasi', '-')}"
+            )
+
+        with st.expander("Hitung ulang evaluasi (eksplisit)", expanded=False):
+            st.warning(
+                "Perhitungan ulang memproses citra uji dan membutuhkan dataset/model. "
+                "Jalankan hanya bila Anda memang ingin memperbarui file hasil."
+            )
+            if st.button("Hitung ulang dan simpan hasil evaluasi", key="btn_eval_yolo"):
+                try:
+                    from scripts.evaluasi import run_evaluation
+
+                    with st.spinner("Menjalankan evaluasi klasik vs YOLO..."):
+                        report = run_evaluation(limit=100, acuan_path=DEFAULT_REFERENCE)
+                    DEFAULT_EVAL_RESULT.parent.mkdir(parents=True, exist_ok=True)
+                    DEFAULT_EVAL_RESULT.write_text(
+                        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+                    )
+                    st.success(f"Hasil disimpan ke {DEFAULT_EVAL_RESULT.as_posix()}. Muat ulang halaman.")
+                except Exception as exc:
+                    render_failure_card(f"Evaluasi gagal: {exc}")
 
     # -------------------------------------------------- 1. Acuan
     with tab_acuan:

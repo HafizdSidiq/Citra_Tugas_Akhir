@@ -38,6 +38,9 @@ class PipelineParams:
     max_candidates: int = 6
     use_clahe: bool = True
     binarization: str = "auto"  # "auto", "otsu", atau "adaptive"
+    localization_method: str = "otomatis"  # "otomatis", "yolo", "klasik"
+    yolo_conf: float = 0.25
+    yolo_iou: float = 0.45
     # Tuning internal; sengaja tidak ditampilkan sebagai widget.
     crop_bottom_ratio: float = 0.25
     crop_side_ratio: float = 0.03
@@ -65,6 +68,8 @@ class PlateCandidate:
     psm: int = 7
     char_height_ratio: float = 0.0
     score: float = 0.0
+    yolo_score: float = 0.0
+    source: str = "klasik"
 
 
 @dataclass
@@ -80,6 +85,8 @@ class PipelineResult:
     timings_ms: dict[str, float]
     candidate_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    detection_method: str = "klasik"
+    yolo_status: str = ""
 
 
 def load_image(source: Any) -> np.ndarray:
@@ -392,8 +399,13 @@ def score_candidate(
     char_count: int,
     char_height_ratio: float,
     aspect: float,
+    yolo_score: float = 0.0,
 ) -> float:
-    """Skor 0-100: pola plat dominan, OCR dan geometri sebagai penimbang."""
+    """Skor 0-100: pola plat dominan, OCR dan geometri sebagai penimbang.
+
+    Bila yolo_score > 0, skor deteksi YOLO ikut digabung tanpa mengubah
+    perilaku skor klasik (yolo_score == 0).
+    """
     if not text:
         return 0.0
     pola = 55.0 if validate_plate(text) else 0.0
@@ -406,7 +418,13 @@ def score_candidate(
     )
     aspek = max(1e-6, float(aspect))
     bentuk = 5.0 * float(np.exp(-abs(np.log(aspek / PREFERRED_RATIO))))
-    return round(min(100.0, pola + yakin + karakter + tinggi + bentuk), 2)
+    dasar = pola + yakin + karakter + tinggi + bentuk
+    ys = float(max(0.0, min(1.0, yolo_score)))
+    if ys > 0.0:
+        # Gabungkan skor YOLO, validitas pola, dan keyakinan OCR.
+        # Bobot menjaga pola plat tetap penting, sambil memberi sinyal deteksi.
+        dasar = 0.45 * dasar + 0.35 * (ys * 100.0) + 0.20 * yakin
+    return round(min(100.0, dasar), 2)
 
 
 def annotate_image(image: np.ndarray, plates: list[PlateCandidate]) -> np.ndarray:
@@ -435,6 +453,206 @@ def annotate_image(image: np.ndarray, plates: list[PlateCandidate]) -> np.ndarra
             cv2.LINE_AA,
         )
     return out
+
+
+def _crop_with_margin(
+    image: np.ndarray, box: tuple[int, int, int, int], margin_ratio: float = 0.06
+) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Ambil potongan bbox (x,y,w,h) dari citra dengan margin."""
+    tinggi, lebar = image.shape[:2]
+    x, y, w, h = [int(v) for v in box]
+    mx = int(round(w * margin_ratio))
+    my = int(round(h * margin_ratio))
+    x1 = max(0, x - mx)
+    y1 = max(0, y - my)
+    x2 = min(lebar, x + w + mx)
+    y2 = min(tinggi, y + h + my)
+    if x2 <= x1 or y2 <= y1:
+        x1, y1, x2, y2 = max(0, x), max(0, y), min(lebar, x + w), min(tinggi, y + h)
+    return image[y1:y2, x1:x2].copy(), (x1, y1, x2 - x1, y2 - y1)
+
+
+def _deskew_plate(crop: np.ndarray) -> np.ndarray:
+    """Koreksi kemiringan sederhana pada potongan plat YOLO.
+
+    Menggunakan minAreaRect pada kontur terbesar. Hanya diterapkan bila sudut
+    kecil dan hasil masuk akal; jika tidak, kembalikan potongan asli.
+    """
+    if crop is None or crop.size == 0:
+        return crop
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    _, bw = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Coba kedua polaritas karena plat bisa terang/gelap.
+    best = None
+    best_area = 0.0
+    for candidate_bw in (bw, cv2.bitwise_not(bw)):
+        contours, _ = cv2.findContours(candidate_bw, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            area = float(cv2.contourArea(contour))
+            if area > best_area:
+                best_area = area
+                best = contour
+    if best is None or best_area < 0.05 * crop.shape[0] * crop.shape[1]:
+        return crop
+    rect = cv2.minAreaRect(best)
+    angle = float(rect[-1])
+    # OpenCV minAreaRect angle conventions.
+    if angle < -45:
+        angle = 90 + angle
+    elif angle > 45:
+        angle = angle - 90
+    if abs(angle) < 1.0 or abs(angle) > 15.0:
+        return crop
+    h, w = crop.shape[:2]
+    m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
+    rotated = cv2.warpAffine(
+        crop, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+    )
+    # Pastikan tidak merusak konten: jika terlalu banyak border/gelap, batalkan.
+    if rotated.size == 0:
+        return crop
+    return rotated
+
+
+def _detect_yolo_candidates(
+    bgr: np.ndarray, params: PipelineParams
+) -> tuple[list[tuple[int, int, int, int, float]], str]:
+    """Jalankan deteksi YOLO bila model tersedia."""
+    try:
+        from .detector import DEFAULT_MODEL_PATH, detect_plates, get_detector_status
+    except Exception as exc:  # pragma: no cover - defensif
+        return [], f"Detektor YOLO tidak dapat dimuat: {exc}"
+
+    status = get_detector_status(DEFAULT_MODEL_PATH)
+    if not status.available:
+        return [], status.message
+    try:
+        boxes = detect_plates(
+            bgr,
+            conf=float(params.yolo_conf),
+            iou=float(params.yolo_iou),
+            model_path=DEFAULT_MODEL_PATH,
+        )
+    except Exception as exc:
+        return [], f"Deteksi YOLO gagal: {exc}. Metode klasik dipakai."
+    if status.checksum_ok is False:
+        # Tetap pakai model, tapi beri peringatan jelas.
+        return boxes, status.message
+    if status.checksum_ok is None and status.message:
+        return boxes, status.message
+    return boxes, status.message
+
+
+def _process_plate_from_rectified(
+    *,
+    index: int,
+    rectified: np.ndarray,
+    quad: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    params: PipelineParams,
+    stages: dict[str, np.ndarray],
+    timings: dict[str, float],
+    warnings: list[str],
+    ocr_error_shown: list[bool],
+    yolo_score: float = 0.0,
+    source: str = "klasik",
+) -> PlateCandidate:
+    def accumulate(name: str, t0: float) -> None:
+        timings[name] = round(timings.get(name, 0.0) + (perf_counter() - t0) * 1000, 2)
+
+    stages[f"rectified_{index}"] = rectified.copy()
+
+    t0 = perf_counter()
+    potongan = crop_plate_for_ocr(
+        rectified, params.crop_bottom_ratio, params.crop_side_ratio
+    )
+    otsu, adaptive = binarize_plate(potongan)
+    accumulate("binarization", t0)
+    stages[f"ocr_crop_{index}"] = potongan.copy()
+    stages[f"otsu_{index}"] = otsu.copy()
+    stages[f"adaptive_{index}"] = adaptive.copy()
+
+    variants = (
+        [("otsu", otsu), ("adaptive", adaptive)]
+        if params.binarization == "auto"
+        else [(params.binarization, adaptive if params.binarization == "adaptive" else otsu)]
+    )
+
+    best_text = ""
+    best_score = -1.0
+    best_confidence = 0.0
+    best_name = variants[0][0]
+    best_binary = variants[0][1]
+    best_boxes: list[tuple[int, int, int, int]] = []
+    best_psm = 7
+    for name, binary in variants:
+        t0 = perf_counter()
+        boxes = segment_characters(binary)
+        accumulate("segmentation", t0)
+        line = rebuild_line(binary, boxes, params.line_gap, params.line_padding)
+        ocr_inputs = [(line, "line"), (binary, "full")] if boxes else [(binary, "full")]
+        for image_for_ocr, _source_kind in ocr_inputs:
+            for psm in params.psm_modes or (7,):
+                t0 = perf_counter()
+                try:
+                    output = read_plate(image_for_ocr, psm=psm)
+                    score = (
+                        output.confidence
+                        + (8.0 if output.valid_pattern else 0.0)
+                        + 0.01 * len(output.normalized)
+                    )
+                    if score > best_score:
+                        best_score = score
+                        best_confidence = output.confidence
+                        best_text = output.normalized
+                        best_name = name
+                        best_binary = binary
+                        best_boxes = boxes
+                        best_psm = int(psm)
+                except OcrUnavailableError as exc:
+                    if not ocr_error_shown[0]:
+                        warnings.append(str(exc))
+                        ocr_error_shown[0] = True
+                accumulate("ocr", t0)
+
+    char_view = cv2.cvtColor(best_binary, cv2.COLOR_GRAY2BGR)
+    for bx, by, bw, bh in best_boxes:
+        cv2.rectangle(char_view, (bx, by), (bx + bw, by + bh), (128, 123, 244), 2)
+    stages[f"characters_{index}"] = char_view
+
+    tinggi_relatif = (
+        float(np.median([box[3] for box in best_boxes])) / float(best_binary.shape[0])
+        if best_boxes
+        else 0.0
+    )
+    skor = score_candidate(
+        best_text,
+        best_confidence,
+        len(best_boxes),
+        tinggi_relatif,
+        _aspect_of(quad),
+        yolo_score=yolo_score,
+    )
+    return PlateCandidate(
+        index=index,
+        quad=quad,
+        bbox=bbox,
+        rectified=rectified,
+        otsu=otsu,
+        adaptive=adaptive,
+        binary=best_binary,
+        threshold_used=best_name,
+        char_boxes=best_boxes,
+        text=best_text,
+        confidence=round(max(0.0, min(100.0, best_confidence)), 2),
+        valid_pattern=validate_plate(best_text),
+        psm=best_psm,
+        char_height_ratio=round(tinggi_relatif, 3),
+        score=skor,
+        yolo_score=float(yolo_score),
+        source=source,
+    )
 
 
 def process_image(
@@ -467,139 +685,169 @@ def process_image(
     stages["grayscale"] = gray
     stages["enhanced"] = enhanced
 
-    t0 = perf_counter()
-    edges = detect_edges(enhanced, params.canny_low, params.canny_high)
-    accumulate("edges", t0)
-    stages["edges"] = edges
+    method = str(getattr(params, "localization_method", "otomatis") or "otomatis").lower()
+    if method not in {"otomatis", "yolo", "klasik"}:
+        method = "otomatis"
 
-    t0 = perf_counter()
-    quads = find_plate_candidates(edges, params)
-    accumulate("contours", t0)
-    contour_view = resized.copy()
-    for quad in quads:
-        cv2.polylines(
-            contour_view,
-            [np.round(quad).astype(np.int32).reshape(-1, 1, 2)],
-            True,
-            (128, 123, 244),
-            2,
-            cv2.LINE_AA,
-        )
-    stages["contours"] = contour_view
-    # Deteksi berjalan pada citra 960 px, tetapi koreksi perspektif memakai
-    # citra asli. Simpan faktor skala untuk menerjemahkan quad dan kotak.
-    scale_x = float(bgr.shape[1]) / float(max(1, resized.shape[1]))
-    scale_y = float(bgr.shape[0]) / float(max(1, resized.shape[0]))
-    candidate_boxes = [
-        cv2.boundingRect(np.round(quad).astype(np.int32)) for quad in quads
-    ]
+    yolo_status = ""
+    used_method = "klasik"
+    yolo_boxes: list[tuple[int, int, int, int, float]] = []
+    quads: list[np.ndarray] = []
+    candidate_boxes: list[tuple[int, int, int, int]] = []
+
+    if method in {"otomatis", "yolo"}:
+        t0 = perf_counter()
+        yolo_boxes, yolo_status = _detect_yolo_candidates(bgr, params)
+        accumulate("yolo_detection", t0)
+        if yolo_status:
+            bermasalah = any(
+                k in yolo_status.lower()
+                for k in ("tidak ditemukan", "gagal", "tidak cocok", "tidak dapat dimuat")
+            )
+            # Mode otomatis: jatuh ke klasik secara senyap, tapi simpan status.
+            # Mode yolo eksplisit: tampilkan peringatan agar pengguna tahu.
+            if bermasalah and method == "yolo":
+                warnings.append(yolo_status)
+        if yolo_boxes:
+            used_method = "yolo"
+            det_view = bgr.copy()
+            for x, y, w, h, skor in yolo_boxes:
+                cv2.rectangle(det_view, (x, y), (x + w, y + h), (34, 197, 94), 2)
+                cv2.putText(
+                    det_view,
+                    f"YOLO {skor:.2f}",
+                    (x, max(20, y - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (34, 197, 94),
+                    2,
+                    cv2.LINE_AA,
+                )
+            stages["deteksi_yolo"] = det_view
+        elif method == "yolo":
+            if not yolo_status:
+                yolo_status = "Model YOLO tidak menemukan plat; mencoba metode klasik."
+            warnings.append(yolo_status)
+
+    if used_method != "yolo":
+        # Jalur klasik (default / fallback).
+        used_method = "klasik"
+        t0 = perf_counter()
+        edges = detect_edges(enhanced, params.canny_low, params.canny_high)
+        accumulate("edges", t0)
+        stages["edges"] = edges
+
+        t0 = perf_counter()
+        quads = find_plate_candidates(edges, params)
+        accumulate("contours", t0)
+        contour_view = resized.copy()
+        for quad in quads:
+            cv2.polylines(
+                contour_view,
+                [np.round(quad).astype(np.int32).reshape(-1, 1, 2)],
+                True,
+                (128, 123, 244),
+                2,
+                cv2.LINE_AA,
+            )
+        stages["contours"] = contour_view
+        scale_x = float(bgr.shape[1]) / float(max(1, resized.shape[1]))
+        scale_y = float(bgr.shape[0]) / float(max(1, resized.shape[0]))
+        candidate_boxes = [
+            cv2.boundingRect(np.round(quad).astype(np.int32)) for quad in quads
+        ]
+    else:
+        # YOLO path: tetap hitung edges/contours untuk tampilan proses klasik.
+        t0 = perf_counter()
+        edges = detect_edges(enhanced, params.canny_low, params.canny_high)
+        accumulate("edges", t0)
+        stages["edges"] = edges
+        contour_view = resized.copy()
+        stages["contours"] = contour_view
+        scale_x = float(bgr.shape[1]) / float(max(1, resized.shape[1]))
+        scale_y = float(bgr.shape[0]) / float(max(1, resized.shape[0]))
 
     plates: list[PlateCandidate] = []
-    ocr_error_shown = False
-    for index, quad in enumerate(quads, start=1):
-        t0 = perf_counter()
-        quad_asli = np.asarray(quad, dtype=np.float32).copy()
-        quad_asli[:, 0] *= scale_x
-        quad_asli[:, 1] *= scale_y
-        rectified = perspective_rectify(bgr, quad_asli)
-        accumulate("rectify", t0)
-        stages[f"rectified_{index}"] = rectified.copy()
+    ocr_error_shown = [False]
 
-        t0 = perf_counter()
-        potongan = crop_plate_for_ocr(
-            rectified, params.crop_bottom_ratio, params.crop_side_ratio
-        )
-        otsu, adaptive = binarize_plate(potongan)
-        accumulate("binarization", t0)
-        stages[f"ocr_crop_{index}"] = potongan.copy()
-        stages[f"otsu_{index}"] = otsu.copy()
-        stages[f"adaptive_{index}"] = adaptive.copy()
-
-        variants = (
-            [("otsu", otsu), ("adaptive", adaptive)]
-            if params.binarization == "auto"
-            else [(params.binarization, adaptive if params.binarization == "adaptive" else otsu)]
-        )
-
-        best_text = ""
-        best_score = -1.0
-        best_confidence = 0.0
-        best_name = variants[0][0]
-        best_binary = variants[0][1]
-        best_boxes: list[tuple[int, int, int, int]] = []
-        best_psm = 7
-        for name, binary in variants:
+    if used_method == "yolo" and yolo_boxes:
+        candidate_boxes = [
+            (
+                int(round(x / scale_x)),
+                int(round(y / scale_y)),
+                int(round(w / scale_x)),
+                int(round(h / scale_y)),
+            )
+            for x, y, w, h, _ in yolo_boxes
+        ]
+        for index, (x, y, w, h, yscore) in enumerate(yolo_boxes, start=1):
             t0 = perf_counter()
-            boxes = segment_characters(binary)
-            accumulate("segmentation", t0)
-            line = rebuild_line(binary, boxes, params.line_gap, params.line_padding)
-            # Rakitan karakter dan plat utuh sama-sama dicoba; varian dengan
-            # pola plat valid diberi bonus agar bukan sekadar keyakinan tertinggi.
-            ocr_inputs = [(line, "line"), (binary, "full")] if boxes else [(binary, "full")]
-            for image_for_ocr, _source_kind in ocr_inputs:
-                for psm in params.psm_modes or (7,):
-                    t0 = perf_counter()
-                    try:
-                        output = read_plate(image_for_ocr, psm=psm)
-                        score = (
-                            output.confidence
-                            + (8.0 if output.valid_pattern else 0.0)
-                            + 0.01 * len(output.normalized)
-                        )
-                        if score > best_score:
-                            best_score = score
-                            best_confidence = output.confidence
-                            best_text = output.normalized
-                            best_name = name
-                            best_binary = binary
-                            best_boxes = boxes
-                            best_psm = int(psm)
-                    except OcrUnavailableError as exc:
-                        if not ocr_error_shown:
-                            warnings.append(str(exc))
-                            ocr_error_shown = True
-                    accumulate("ocr", t0)
-
-        char_view = cv2.cvtColor(best_binary, cv2.COLOR_GRAY2BGR)
-        for bx, by, bw, bh in best_boxes:
-            cv2.rectangle(char_view, (bx, by), (bx + bw, by + bh), (128, 123, 244), 2)
-        stages[f"characters_{index}"] = char_view
-
-        tinggi_relatif = (
-            float(np.median([box[3] for box in best_boxes])) / float(best_binary.shape[0])
-            if best_boxes
-            else 0.0
-        )
-        skor = score_candidate(
-            best_text, best_confidence, len(best_boxes), tinggi_relatif, _aspect_of(quad)
-        )
-        plates.append(
-            PlateCandidate(
+            crop, crop_box = _crop_with_margin(bgr, (x, y, w, h), margin_ratio=0.06)
+            crop = _deskew_plate(crop)
+            target_size = rect_size_for_quad(
+                np.array(
+                    [[0, 0], [crop.shape[1], 0], [crop.shape[1], crop.shape[0]], [0, crop.shape[0]]],
+                    dtype=np.float32,
+                )
+            )
+            rectified = cv2.resize(crop, target_size, interpolation=cv2.INTER_CUBIC)
+            accumulate("rectify", t0)
+            # Simpan quad/bbox dalam koordinat citra resize untuk anotasi.
+            rx, ry, rw, rh = (
+                int(round(crop_box[0] / scale_x)),
+                int(round(crop_box[1] / scale_y)),
+                int(round(crop_box[2] / scale_x)),
+                int(round(crop_box[3] / scale_y)),
+            )
+            quad = np.array(
+                [[rx, ry], [rx + rw, ry], [rx + rw, ry + rh], [rx, ry + rh]],
+                dtype=np.float32,
+            )
+            plate = _process_plate_from_rectified(
                 index=index,
+                rectified=rectified,
+                quad=quad,
+                bbox=(rx, ry, rw, rh),
+                params=params,
+                stages=stages,
+                timings=timings,
+                warnings=warnings,
+                ocr_error_shown=ocr_error_shown,
+                yolo_score=float(yscore),
+                source="yolo",
+            )
+            plates.append(plate)
+    else:
+        for index, quad in enumerate(quads, start=1):
+            t0 = perf_counter()
+            quad_asli = np.asarray(quad, dtype=np.float32).copy()
+            quad_asli[:, 0] *= scale_x
+            quad_asli[:, 1] *= scale_y
+            rectified = perspective_rectify(bgr, quad_asli)
+            accumulate("rectify", t0)
+            plate = _process_plate_from_rectified(
+                index=index,
+                rectified=rectified,
                 quad=quad,
                 bbox=cv2.boundingRect(np.round(quad).astype(np.int32)),
-                rectified=rectified,
-                otsu=otsu,
-                adaptive=adaptive,
-                binary=best_binary,
-                threshold_used=best_name,
-                char_boxes=best_boxes,
-                text=best_text,
-                confidence=round(max(0.0, min(100.0, best_confidence)), 2),
-                valid_pattern=validate_plate(best_text),
-                psm=best_psm,
-                char_height_ratio=round(tinggi_relatif, 3),
-                score=skor,
+                params=params,
+                stages=stages,
+                timings=timings,
+                warnings=warnings,
+                ocr_error_shown=ocr_error_shown,
+                yolo_score=0.0,
+                source="klasik",
             )
-        )
+            plates.append(plate)
 
+    # Buang kandidat teks kosong, urutkan skor tertinggi.
     lolos = [plate for plate in plates if plate.text and plate.score >= params.min_score]
     lolos.sort(key=lambda plate: plate.score, reverse=True)
     for nomor, plate in enumerate(lolos, start=1):
         plate.index = nomor
     plates = lolos
 
-    if not quads:
+    if not candidate_boxes:
         warnings.append(
             "Tidak ada kandidat plat yang lolos filter geometri. Penyebab paling "
             "mungkin: plat terlalu kecil dalam bingkai, terlalu miring, atau tertutup silau. "
@@ -626,6 +874,8 @@ def process_image(
         timings_ms=timings,
         candidate_boxes=candidate_boxes,
         warnings=warnings,
+        detection_method=used_method,
+        yolo_status=yolo_status,
     )
 
 

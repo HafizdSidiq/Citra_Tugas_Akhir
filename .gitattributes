@@ -1,0 +1,2 @@
+# Artefak model ONNX besar memakai Git LFS
+models/*.onnx filter=lfs diff=lfs merge=lfs -text
