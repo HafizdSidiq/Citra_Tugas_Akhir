@@ -14,7 +14,23 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-import streamlit as st
+
+try:
+    import streamlit as st
+except Exception:  # pragma: no cover - dipakai saat script berjalan tanpa streamlit
+    class _DummyStreamlit:
+        secrets = {}
+
+        def cache_data(self, *args, **kwargs):
+            def decorator(fn):
+                return fn
+
+            # Mendukung @st.cache_data dan @st.cache_data(...)
+            if args and callable(args[0]) and len(args) == 1 and not kwargs:
+                return args[0]
+            return decorator
+
+    st = _DummyStreamlit()
 
 DATASET_HANDLE = "juanthomaswijaya/indonesian-license-plate-dataset"
 IMAGE_TEMPLATE = "Indonesian License Plate Dataset/images/test/{name}.jpg"
