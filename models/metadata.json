@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "created_at": "2026-12-01T23:14:39.319385+00:00",
+  "base_model": "yolo11n.pt",
+  "epochs": 10,
+  "batch": 16,
+  "imgsz": 640,
+  "seed": 42,
+  "patience": 20,
+  "splits": {
+    "train": 800,
+    "val": 100,
+    "test": 100
+  },
+  "test_metrics": {
+    "precision": 0.9876841932630103,
+    "recall": 0.9187817258883249,
+    "mAP50": 0.9614121212069966,
+    "mAP50-95": 0.7019027692697126
+  },
+  "onnx": {
+    "path": "models/plat_detector.onnx",
+    "opset": 12,
+    "dynamic": false,
+    "simplify": true
+  },
+  "sha256": "4622c915df3e603d77180bc61a1053b67ba58fb1e68cb7e7591124eedfa443f8",
+  "training_data_yaml": "/content/Citra_Tugas_Akhir/data/indonesian-license-plate-dataset/data.yaml",
+  "ultralytics_results_dir": "/content/Citra_Tugas_Akhir/runs/detect/plat_detector",
+  "license_note": "Model dilatih untuk tugas akademik; dataset sumber berlisensi Unknown."
+}
