@@ -26,7 +26,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dataset",
         default="juanthomaswijaya/indonesian-license-plate-dataset",
-        help="Handle dataset Kaggle.",
+        help="Handle dataset Kaggle (dipakai bila --local-source tidak diberikan).",
+    )
+    parser.add_argument(
+        "--local-source",
+        type=Path,
+        default=None,
+        help="Path folder dataset lokal/sudah diekstrak (melewati download kagglehub).",
     )
     parser.add_argument(
         "--force",
@@ -152,8 +158,14 @@ def main() -> None:
         shutil.rmtree(output)
     output.mkdir(parents=True, exist_ok=True)
 
-    downloaded = _download_dataset(args.dataset)
-    split_root = _find_split_root(downloaded)
+    if args.local_source:
+        source_root = Path(args.local_source).resolve()
+        if not source_root.exists():
+            raise SystemExit(f"--local-source tidak ditemukan: {source_root}")
+        split_root = _find_split_root(source_root)
+    else:
+        downloaded = _download_dataset(args.dataset)
+        split_root = _find_split_root(downloaded)
 
     counts = {}
     for split in ("train", "val", "test"):
