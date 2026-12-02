@@ -329,4 +329,121 @@ with st.container(border=True, key="kartu_baca"):
             note="Ringkasan ini muncul hanya setelah ada hasil pembacaan.",
         )
 
+# ------------------------------------------------ Verifikasi / Feedback
+st.divider()
+st.subheader("Verifikasi hasil")
+st.caption(
+    "Konfirmasi hasil bacaan. Jika salah, koreksi teks/box dan simpan sebagai feedback "
+    "untuk evaluasi atau retraining di luar aplikasi."
+)
+
+result = st.session_state.get("result")
+if result is None:
+    st.info("Belum ada hasil untuk diverifikasi. Jalankan Baca plat terlebih dulu.")
+else:
+    import cv2
+    import numpy as np
+    from core.feedback import feedback_stats, save_feedback
+    from core.detector import get_detector_status, DEFAULT_MODEL_PATH, DEFAULT_METADATA_PATH
+
+    status_verif = st.radio(
+        "Apakah hasil plat sudah benar?",
+        ["Belum diverifikasi", "Benar", "Salah"],
+        horizontal=True,
+        key="verif_status",
+    )
+
+    asli = result.stages.get("original")
+    resize = result.stages.get("resize", asli)
+    sx = float(asli.shape[1]) / float(max(1, resize.shape[1]))
+    sy = float(asli.shape[0]) / float(max(1, resize.shape[0]))
+
+    def _to_orig(box):
+        x, y, w, h = [int(v) for v in box]
+        return [int(round(x * sx)), int(round(y * sy)), int(round(w * sx)), int(round(h * sy))]
+
+    kandidat_boxes = []
+    kandidat_labels = []
+    for p in result.plates:
+        b = _to_orig(p.bbox)
+        kandidat_boxes.append(b)
+        kandidat_labels.append(f"{p.index}. {p.text or '?'} | skor {p.score:.1f} | box {b}")
+
+    if status_verif == "Salah":
+        if st.button("Cari ulang deteksi (conf rendah / lebih banyak kandidat)", key="btn_cari_ulang"):
+            try:
+                params2 = PipelineParams(**{**vars(params), "min_score": 0.0, "yolo_conf": 0.1, "max_candidates": 12})
+                hasil2 = _proses_tersimpan(
+                    hashlib.sha256(st.session_state.get("sumber_bytes", b"")).hexdigest() + ":ulang",
+                    tuple(sorted(vars(params2).items())),
+                    st.session_state.get("sumber_bytes", b""),
+                )
+                st.session_state["result_cari_ulang"] = hasil2
+                st.success("Deteksi ulang selesai. Kandidat diperbarui di bawah.")
+            except Exception as exc:
+                st.error(f"Gagal cari ulang: {exc}")
+
+        hasil_ulang = st.session_state.get("result_cari_ulang")
+        if hasil_ulang is not None:
+            for p in hasil_ulang.plates:
+                b = _to_orig(p.bbox)
+                label = f"ULANG {p.index}. {p.text or '?'} | skor {p.score:.1f} | box {b}"
+                if b not in kandidat_boxes:
+                    kandidat_boxes.append(b)
+                    kandidat_labels.append(label)
+
+        if not kandidat_labels:
+            kandidat_labels = ["(tidak ada kandidat)"]
+            kandidat_boxes = [[0, 0, 0, 0]]
+
+        pilih = st.selectbox("Pilih kandidat box", options=list(range(len(kandidat_labels))), format_func=lambda i: kandidat_labels[i], key="pilih_box_koreksi")
+        correct_text = st.text_input("Teks plat yang benar", value=result.text or "", key="correct_text_input")
+        correct_box = kandidat_boxes[pilih] if kandidat_boxes else [0, 0, 0, 0]
+
+        if st.button("Simpan koreksi feedback", type="primary", key="btn_simpan_feedback"):
+            norm = "".join(ch for ch in correct_text.upper() if ch.isalnum())
+            if not norm:
+                st.error("Isi teks plat yang benar.")
+            else:
+                det_status = get_detector_status(DEFAULT_MODEL_PATH, DEFAULT_METADATA_PATH)
+                sha = None
+                if det_status.metadata:
+                    sha = det_status.metadata.get("sha256")
+                pred_box = _to_orig(result.plates[0].bbox) if result.plates else None
+                rec = save_feedback(
+                    image_bgr=asli,
+                    source_name=str(st.session_state.get("sumber_nama", "")),
+                    predicted_text=result.text or "",
+                    predicted_box=pred_box,
+                    correct_text=norm,
+                    correct_box=correct_box,
+                    detection_method=getattr(result, "detection_method", "klasik"),
+                    model_sha256=sha,
+                    extra={"verification": "salah", "selected_candidate": kandidat_labels[pilih] if kandidat_labels else None},
+                )
+                st.success(f"Feedback tersimpan: {rec.get('image_file')}")
+                st.json(feedback_stats())
+
+    elif status_verif == "Benar":
+        if st.button("Simpan konfirmasi benar", key="btn_simpan_benar"):
+            det_status = get_detector_status(DEFAULT_MODEL_PATH, DEFAULT_METADATA_PATH)
+            sha = det_status.metadata.get("sha256") if det_status.metadata else None
+            pred_box = _to_orig(result.plates[0].bbox) if result.plates else None
+            rec = save_feedback(
+                image_bgr=asli,
+                source_name=str(st.session_state.get("sumber_nama", "")),
+                predicted_text=result.text or "",
+                predicted_box=pred_box,
+                correct_text=result.text or "",
+                correct_box=pred_box,
+                detection_method=getattr(result, "detection_method", "klasik"),
+                model_sha256=sha,
+                extra={"verification": "benar"},
+            )
+            st.success(f"Konfirmasi tersimpan: {rec.get('image_file')}")
+            st.json(feedback_stats())
+
+    with st.expander("Statistik feedback", expanded=False):
+        st.json(feedback_stats())
+
 mark_intro_done()
