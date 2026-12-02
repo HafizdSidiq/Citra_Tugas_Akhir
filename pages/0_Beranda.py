@@ -53,9 +53,9 @@ with st.container(border=True, key="kartu_bento"):
                 "bento-kuning",
             ),
             (
-                "0",
-                "Deep learning",
-                "Tanpa PyTorch atau TensorFlow; seluruh alur memakai OpenCV dan Tesseract.",
+                "2",
+                "Metode lokalisasi",
+                "Klasik OpenCV dan YOLO ONNX opsional; bila model tidak tersedia, otomatis kembali ke klasik.",
                 "bento-tosca",
             ),
         ]
